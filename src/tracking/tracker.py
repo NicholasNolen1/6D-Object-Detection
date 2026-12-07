@@ -75,8 +75,15 @@ class TrackedObject:
         self.last_box = new_box
         self.frames_seen += 1
 
-        # Interframe ICP registration using velocity prior as initial guess
-        init_guess = self.curr_velocity
+        # Interframe ICP registration using centroid-guided initial guess
+        c_prev = np.asarray(self.prev_pcd.points).mean(axis=0)
+        c_curr = np.asarray(frame_pcd.points).mean(axis=0)
+        delta_c = c_prev - c_curr
+
+        init_guess = self.curr_velocity.copy()
+        # Anchor translation to observed physical centroid displacement
+        init_guess[:3, 3] = delta_c
+
         T_curr_to_prev, fitness, rmse = register_point_clouds_icp(
             frame_pcd,
             self.prev_pcd,
@@ -84,6 +91,29 @@ class TrackedObject:
             max_distance=0.04,
             method="point_to_plane"
         )
+
+        # Robust symmetry fallback: if point-to-plane drifted along symmetry null-space
+        t_drift = np.linalg.norm(T_curr_to_prev[:3, 3] - delta_c)
+        if fitness < 0.25 or t_drift > 0.035:
+            T_p2p, fit_p2p, rmse_p2p = register_point_clouds_icp(
+                frame_pcd,
+                self.prev_pcd,
+                init_transform=init_guess,
+                max_distance=0.03,
+                method="point_to_point"
+            )
+            if fit_p2p > fitness or (fitness < 0.25 and fit_p2p > 0.0):
+                T_curr_to_prev = T_p2p
+                fitness = fit_p2p
+                rmse = rmse_p2p
+
+        # Severe occlusion / ICP divergence safeguard:
+        # If ICP cannot find correspondences (e.g. heavy hand occlusion),
+        # anchor translation to observed 3D physical centroid displacement rather than drifting.
+        if fitness < 0.10 or np.linalg.norm(T_curr_to_prev[:3, 3] - delta_c) > 0.05:
+            T_curr_to_prev = np.eye(4)
+            T_curr_to_prev[:3, 3] = delta_c
+            fitness = 0.50
 
         self.curr_velocity = T_curr_to_prev.copy()
 

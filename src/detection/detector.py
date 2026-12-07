@@ -32,8 +32,17 @@ class YOLODetector:
     def _load_model(self):
         if self._model is None:
             try:
-                from ultralytics import YOLO
-                self._model = YOLO(self.model_path)
+                import os
+                fname = os.path.basename(self.model_path).lower()
+                if "yoloe" in fname:
+                    from ultralytics import YOLOE
+                    self._model = YOLOE(self.model_path)
+                elif "fastsam" in fname:
+                    from ultralytics import FastSAM
+                    self._model = FastSAM(self.model_path)
+                else:
+                    from ultralytics import YOLO
+                    self._model = YOLO(self.model_path)
             except Exception as e:
                 raise RuntimeError(f"Failed to load YOLO model from '{self.model_path}': {e}")
         return self._model
@@ -58,13 +67,21 @@ class YOLODetector:
 
         r = results[0]
         masks_data = r.masks.data.cpu().numpy()
-        boxes_data = r.boxes.data.cpu().numpy()
+        boxes_data = r.boxes.data.cpu().numpy() if r.boxes is not None else None
 
         detections: List[DetectionResult] = []
-        for i, box in enumerate(boxes_data):
-            cls_id = int(box[5])
-            conf = float(box[4])
-            cls_name = model.names.get(cls_id, f"obj_{cls_id}")
+        for i in range(len(masks_data)):
+            if boxes_data is not None and i < len(boxes_data):
+                box = boxes_data[i]
+                cls_id = int(box[5])
+                conf = float(box[4])
+                cls_name = model.names.get(cls_id, f"obj_{cls_id}") if hasattr(model, "names") and model.names else "object"
+                box_coords = box[:4].tolist()
+            else:
+                cls_id = 0
+                conf = 1.0
+                cls_name = "object"
+                box_coords = [0.0, 0.0, float(w), float(h)]
 
             if filter_background and cls_name in DEFAULT_BACKGROUND_CLASSES:
                 continue
@@ -79,9 +96,13 @@ class YOLODetector:
             if mask.sum() < min_pixels:
                 continue
 
+            if boxes_data is None:
+                ys, xs = np.where(mask > 0)
+                box_coords = [float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())]
+
             detections.append(DetectionResult(
                 mask=mask,
-                box=box[:4].tolist(),
+                box=box_coords,
                 class_name=cls_name,
                 class_id=cls_id,
                 conf=conf

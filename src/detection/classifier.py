@@ -44,25 +44,26 @@ def classify_point_cloud_from_masks(
     point_to_pixel_map: np.ndarray,
     valid_proj: np.ndarray,
     detections: List[DetectionResult],
-    min_points: int = 50
+    min_points: int = 50,
+    color_bgr: Optional[np.ndarray] = None,
+    hand_mask: Optional[np.ndarray] = None,
+    exclude_hand: bool = True,
+    erode_mask: bool = True,
+    depth_gate_window: Optional[float] = 0.08,
+    use_clustering: bool = True
 ) -> Tuple[List[SegmentedObject], np.ndarray]:
     """
     Stage 4: Classifies the individual points of the 3D Point Cloud using 2D projected masks.
+    Includes:
+      1. Hand/Manipulator Exclusion: Strips occluding human hands/fingers without morphing
+         or hollowing out rigid objects (e.g. preserves red soup can labels and brown boxes).
+         Leaves clean cutouts where fingers touched the object.
+      2. Boundary Erosion: Strips flying depth-edge pixels at silhouette boundaries.
+      3. Metric Depth-Gating: Rejects background table/wall surfaces within the 2D bounding silhouette.
+      4. Contiguous 3D Clustering: Keeps the primary connected body to eliminate detached floaters.
 
     Math:
-      Point p_i in P belongs to Object k <=> Mask_k(u_i, v_i) == 1
-
-    Parameters:
-      pts_3d: (N, 3) float32 array of 3D scene points
-      colors_3d: (N, 3) float32 array of point colors, or None
-      point_to_pixel_map: (N, 2) int array of projected coordinates (u, v)
-      valid_proj: (N,) bool array indicating valid 2D projections
-      detections: List of 2D DetectionResult instances from Stage 3
-      min_points: Minimum 3D points required to retain an object instance
-
-    Returns:
-      segmented_instances: List[SegmentedObject] containing isolated 3D geometry
-      point_labels: (N,) int array assigning each 3D point to an instance ID (0 = unclassified / background)
+      Point p_i in P belongs to Object k <=> Mask_k(u_i, v_i) == 1 and not Hand(u_i, v_i) and |Z_i - Z_med| < delta_Z
     """
     point_labels = np.zeros(len(pts_3d), dtype=int)
     segmented_instances: List[SegmentedObject] = []
@@ -73,15 +74,65 @@ def classify_point_cloud_from_masks(
     u = point_to_pixel_map[:, 0]
     v = point_to_pixel_map[:, 1]
 
+    # Pre-process hand/manipulator mask if supplied
+    hand_dilated = None
+    if exclude_hand and hand_mask is not None and (hand_mask > 0).any():
+        hand_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        hand_dilated = cv2.dilate((hand_mask > 0).astype(np.uint8), hand_kernel) > 0
+
+    # Calibrated skin map if color_bgr is supplied and no explicit hand_mask was passed
+    skin_raw = None
+    if exclude_hand and hand_dilated is None and color_bgr is not None:
+        r = color_bgr[:, :, 2].astype(int)
+        g = color_bgr[:, :, 1].astype(int)
+        b = color_bgr[:, :, 0].astype(int)
+        # Calibrated human skin tone (distinguishes skin from pure saturated red or dark cardboard)
+        skin_raw = (r > 60) & (g > 35) & (b > 20) & (r > g) & (g > b) & ((r - g) >= 12) & ((r - g) <= 80)
+
     for inst_idx, det in enumerate(detections):
         mask_2d = det.mask
         inst_id = inst_idx + 1
         mh, mw = mask_2d.shape[:2]
 
-        # Evaluate 3D point membership: does the point's projection land on this mask?
+        # 1. Morphological boundary erosion to strip flying edge pixels
+        if erode_mask and mask_2d.sum() > 200:
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            eval_mask = cv2.erode(mask_2d, kernel, iterations=1)
+        else:
+            eval_mask = mask_2d.copy()
+
+        # 2. Subtract hand/finger pixels from the object mask without morphing the object
+        if hand_dilated is not None:
+            # Only subtract where the manipulator actually touches/overlaps this object
+            if ((hand_dilated > 0) & (eval_mask > 0)).any():
+                eval_mask = (eval_mask > 0) & (~hand_dilated)
+        elif skin_raw is not None:
+            # Check if an external hand/arm enters this object mask from outside the boundary
+            kernel_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+            outside_ring = cv2.dilate(eval_mask.astype(np.uint8), kernel_ring) - eval_mask.astype(np.uint8)
+            outside_skin = (outside_ring > 0) & skin_raw
+            if outside_skin.sum() > 40:
+                # An external hand is entering the object! Find connected skin component inside object
+                num_labels, labels = cv2.connectedComponents((skin_raw | (outside_skin > 0)).astype(np.uint8))
+                overlap_labels = set(np.unique(labels[outside_skin]))
+                overlap_labels.discard(0)
+                if overlap_labels:
+                    hand_in_obj = np.isin(labels, list(overlap_labels))
+                    hand_in_obj_dil = cv2.dilate(hand_in_obj.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+                    eval_mask = (eval_mask > 0) & (hand_in_obj_dil == 0)
+
+        # 3. Evaluate 2D projection membership
         is_point_in_mask = np.zeros(len(pts_3d), dtype=bool)
         in_bounds = valid_proj & (v >= 0) & (v < mh) & (u >= 0) & (u < mw)
-        is_point_in_mask[in_bounds] = mask_2d[v[in_bounds], u[in_bounds]] > 0
+        is_point_in_mask[in_bounds] = eval_mask[v[in_bounds], u[in_bounds]] > 0
+
+        # 4. Metric depth-gating: filter out background surfaces (table/wall) caught inside 2D mask
+        if depth_gate_window is not None and np.count_nonzero(is_point_in_mask) > 20:
+            cand_z = pts_3d[is_point_in_mask, 2]
+            z_med = np.median(cand_z)
+            within_depth = np.abs(cand_z - z_med) <= depth_gate_window
+            mask_indices = np.where(is_point_in_mask)[0]
+            is_point_in_mask[mask_indices[~within_depth]] = False
 
         # Assign instance label to point
         point_labels[is_point_in_mask] = inst_id
@@ -91,6 +142,15 @@ def classify_point_cloud_from_masks(
 
         if len(obj_pts) >= min_points:
             obj_pcd = points_to_open3d(obj_pts, obj_colors)
+
+            # 5. Connected 3D clustering: retain only the primary contiguous body
+            if use_clustering and len(obj_pcd.points) > 30:
+                labels = np.array(obj_pcd.cluster_dbscan(eps=0.025, min_points=15))
+                if len(labels) > 0 and labels.max() >= 0:
+                    ul, uc = np.unique(labels[labels >= 0], return_counts=True)
+                    obj_pcd = obj_pcd.select_by_index(np.where(labels == ul[np.argmax(uc)])[0])
+
+            # 6. Statistical Outlier Removal
             obj_pcd = filter_outliers(obj_pcd, nb_neighbors=25, std_ratio=1.5)
 
             segmented_instances.append(SegmentedObject(

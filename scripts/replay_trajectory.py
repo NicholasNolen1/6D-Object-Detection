@@ -92,7 +92,7 @@ def main():
 
     # 2. Track objects across frames
     tracker = MultiObjectTracker(iou_thresh=0.15)
-    detector = YOLODetector("yolov8n-seg.pt") if args.mask_source == "yolo" else None
+    detector = YOLODetector("yolov8n-seg.pt")
 
     # History of camera poses per track_id: {tid: [T_cam_from_curr_frame, ...]}
     track_pose_histories = {}
@@ -105,6 +105,14 @@ def main():
         frame = seq.get_frame(idx)
         pts_3d, colors_3d, _ = rgbd_to_scene_point_cloud(frame.depth, frame.color_rgb, intrinsics)
         proj_img, pt2px, valid_proj = project_point_cloud_to_2d(pts_3d, colors_3d, intrinsics)
+
+        # Detect human manipulator / person to excise occluding hand/fingers without morphing objects
+        person_dets = detector.detect(proj_img, conf_thresh=0.15, filter_background=False)
+        person_accum = np.zeros(proj_img.shape[:2], dtype=np.uint8)
+        for pd in person_dets:
+            if pd.class_name == "person":
+                person_accum = np.maximum(person_accum, pd.mask)
+        hand_mask = person_accum if person_accum.sum() > 0 else None
 
         detections = []
         if args.mask_source == "gt":
@@ -121,10 +129,13 @@ def main():
         else:
             yolo_dets = detector.detect(proj_img, conf_thresh=0.10, filter_background=True)
             for det in yolo_dets:
-                det.class_name = det.class_name.lower()
-                detections.append(det)
+                if det.class_name.lower() != "person":
+                    det.class_name = det.class_name.lower()
+                    detections.append(det)
 
-        segmented, _ = classify_point_cloud_from_masks(pts_3d, colors_3d, pt2px, valid_proj, detections)
+        segmented, _ = classify_point_cloud_from_masks(
+            pts_3d, colors_3d, pt2px, valid_proj, detections, color_bgr=frame.color_bgr, hand_mask=hand_mask
+        )
         for s in segmented:
             s.gt_name = match_det_to_gt(s.class_name, seq.object_names)
 

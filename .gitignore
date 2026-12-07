@@ -54,6 +54,9 @@ outputs/
 *.obj
 *.stl
 
+# External third-party repositories
+third_party/
+
 # IDE & OS files
 .DS_Store
 .vscode/

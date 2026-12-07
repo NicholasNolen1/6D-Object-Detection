@@ -160,10 +160,8 @@ def main():
             pcd = mesh.sample_points_uniformly(number_of_points=1000)
             cad_points_dict[obj_name] = np.asarray(pcd.points)
 
-    # 3. Initialize YOLO Detector
-    detector = None
-    if args.mask_source == "yolo":
-        detector = YOLODetector("yolov8n-seg.pt")
+    # 3. Initialize YOLO Detector (used for 2D detection and manipulator/hand disambiguation)
+    detector = YOLODetector("yolov8n-seg.pt")
 
     # 4. Multi-Object Tracker
     tracker = MultiObjectTracker(iou_thresh=0.15)
@@ -200,9 +198,20 @@ def main():
         )
 
         # -------------------------------------------------------------------------
-        # STAGE 3: 2D Instance Detection on the Projected Plane
+        # STAGE 3: 2D Instance Detection & Manipulator Disambiguation
         # -------------------------------------------------------------------------
         detections = []
+        hand_mask = None
+
+        # Check for person/manipulator in the scene
+        person_dets = detector.detect(proj_image, conf_thresh=0.15, filter_background=False)
+        person_accum = np.zeros(proj_image.shape[:2], dtype=np.uint8)
+        for pd in person_dets:
+            if pd.class_name == "person":
+                person_accum = np.maximum(person_accum, pd.mask)
+        if person_accum.sum() > 0:
+            hand_mask = person_accum
+
         if args.mask_source == "gt":
             for obj_name, mask in frame.gt_masks.items():
                 if mask.sum() > 80:
@@ -224,14 +233,16 @@ def main():
                 min_pixels=80
             )
             for det in yolo_dets:
-                matched_gt = match_det_to_gt(det.class_name, sequence.object_names)
-                detections.append(det)
+                if det.class_name != "person":
+                    matched_gt = match_det_to_gt(det.class_name, sequence.object_names)
+                    detections.append(det)
 
         # -------------------------------------------------------------------------
         # STAGE 4: Classify the individual 3D points of the Point Cloud from 2D masks!
         # -------------------------------------------------------------------------
         segmented_instances, point_labels = classify_point_cloud_from_masks(
-            pts_3d, colors_3d, pt2px_map, valid_proj, detections, min_points=50
+            pts_3d, colors_3d, pt2px_map, valid_proj, detections,
+            min_points=50, color_bgr=frame.color_bgr, hand_mask=hand_mask
         )
 
         # Attach matched ground-truth names

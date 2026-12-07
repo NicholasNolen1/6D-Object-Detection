@@ -68,7 +68,8 @@ def test_classify_point_cloud_from_masks():
     ]
 
     segmented, labels = classify_point_cloud_from_masks(
-        pts_3d, colors_3d, pt2px, valid_proj, detections, min_points=50
+        pts_3d, colors_3d, pt2px, valid_proj, detections, min_points=50,
+        erode_mask=False, depth_gate_window=None, use_clustering=False, exclude_hand=False
     )
 
     assert len(segmented) == 2
@@ -82,6 +83,70 @@ def test_classify_point_cloud_from_masks():
     assert np.all(labels[:100] == 1)
     assert np.all(labels[100:200] == 2)
     assert np.all(labels[200:] == 0)
+
+
+def test_hand_occlusion_and_depth_gating():
+    # 100 object points (red/can color) at Z ~ 0.9m and 50 hand points at Z ~ 0.9m
+    np.random.seed(42)
+    can_pts = np.random.normal(loc=[0, 0, 0.9], scale=0.01, size=(100, 3)).astype(np.float32)
+    hand_pts = np.random.normal(loc=[0, 0, 0.9], scale=0.01, size=(50, 3)).astype(np.float32)
+    pts_3d = np.vstack([can_pts, hand_pts])
+
+    colors_can = np.full((100, 3), [0.9, 0.1, 0.1], dtype=np.float32)
+    colors_hand = np.full((50, 3), [0.8, 0.6, 0.5], dtype=np.float32)
+    colors_3d = np.vstack([colors_can, colors_hand])
+
+    pt2px = np.full((150, 2), 100, dtype=int)
+    valid_proj = np.ones(150, dtype=bool)
+
+    # 100 can points land on right side of mask (u=120, v=100)
+    # 50 hand points land on left side of mask (u=95, v=100)
+    pt2px[:100] = [120, 100]
+    pt2px[100:] = [95, 100]
+
+    mask = np.zeros((480, 640), dtype=np.uint8)
+    mask[80:120, 90:130] = 1
+    detections = [DetectionResult(mask=mask, box=[90.0, 80.0, 130.0, 120.0], class_name="can", class_id=40, conf=1.0)]
+
+    # Explicit hand mask covering the hand region (x=90..102)
+    hand_mask = np.zeros((480, 640), dtype=np.uint8)
+    hand_mask[80:120, 90:102] = 1
+
+    segmented, _ = classify_point_cloud_from_masks(
+        pts_3d, colors_3d, pt2px, valid_proj, detections, min_points=50,
+        hand_mask=hand_mask, exclude_hand=True, erode_mask=False, depth_gate_window=0.08, use_clustering=False
+    )
+
+    assert len(segmented) == 1
+    # Hand points were excised, keeping only can points (<= 100)
+    assert segmented[0].num_points >= 80
+    assert len(segmented[0].point_indices) == 100
+
+
+def test_hand_mask_preserves_untouched_object():
+    # Verify that an object untouched by hand (e.g. red soup can, brown box) is 100% preserved
+    pts_3d = np.random.normal(loc=[0, 0, 0.9], scale=0.01, size=(100, 3)).astype(np.float32)
+    colors_3d = np.full((100, 3), [0.9, 0.1, 0.1], dtype=np.float32)
+    pt2px = np.full((100, 2), 100, dtype=int)
+    valid_proj = np.ones(100, dtype=bool)
+
+    mask = np.zeros((480, 640), dtype=np.uint8)
+    mask[90:110, 90:110] = 1
+    detections = [DetectionResult(mask=mask, box=[90.0, 90.0, 110.0, 110.0], class_name="can", class_id=40, conf=1.0)]
+
+    # Hand mask somewhere else in the image (x=300..350)
+    hand_mask = np.zeros((480, 640), dtype=np.uint8)
+    hand_mask[300:350, 300:350] = 1
+
+    segmented, _ = classify_point_cloud_from_masks(
+        pts_3d, colors_3d, pt2px, valid_proj, detections, min_points=50,
+        hand_mask=hand_mask, exclude_hand=True, erode_mask=False, depth_gate_window=0.08, use_clustering=False
+    )
+
+    assert len(segmented) == 1
+    # Untouched object was NOT morphed or stripped
+    assert len(segmented[0].point_indices) == 100
+    assert segmented[0].num_points >= 80
 
 
 def test_render_mask_overlays():
